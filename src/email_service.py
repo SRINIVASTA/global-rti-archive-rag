@@ -21,20 +21,18 @@ class EnterpriseEmailService:
         if not os.path.exists(attachment_path):
             raise FileNotFoundError(f"Attachment target missing: {attachment_path}")
 
-        email_secrets = st.secrets.get("email", {})
-        s_email = sender_email or email_secrets.get("sender_email")
-        s_pass = app_password or email_secrets.get("app_password")
+        gmail_secrets = st.secrets.get("gmail", {})
+        s_email = sender_email or gmail_secrets.get("username")
+        s_pass = app_password or gmail_secrets.get("app_password")
 
         if not s_email or not s_pass:
-            raise ValueError("Missing sender_email or app_password in st.secrets['email'].")
+            raise ValueError("Missing 'username' or 'app_password' under [gmail] in st.secrets.")
 
         recipient_list = [email.strip() for email in recipient_string.split(",") if email.strip()]
         if not recipient_list:
             raise ValueError("No valid recipient email addresses found.")
 
-        email_subject = subject or email_secrets.get(
-            "default_subject", "Automated Briefing: Global Open Government & RTI Research Report"
-        )
+        email_subject = subject or "Automated Executive Briefing: Global Open Government & RTI Research Report"
         email_body = body or (
             "Hello,\n\nPlease find attached the compiled Open Government & RTI Public Records Research Report."
         )
