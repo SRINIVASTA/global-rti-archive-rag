@@ -1,5 +1,7 @@
+import re
 from groq import Groq
 import numpy as np
+from rank_bm25 import BM25Okapi
 
 
 def build_chunks(item_id: str, pages: list[tuple[int, str]], chunk_size: int = 800, overlap: int = 100):
@@ -15,11 +17,79 @@ def build_chunks(item_id: str, pages: list[tuple[int, str]], chunk_size: int = 8
     return chunks
 
 
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
 def retrieve_top_chunks(question: str, chunks: list[dict], embeddings: np.ndarray, embedder, top_k: int = 4):
+    """Hybrid Reranker: 55% Dense Semantic + 35% BM25 Exact Keyword + 10% Operative-Clause Boost."""
+    if not chunks:
+        return []
+
+    # 1. Dense Semantic Similarity (normalized 0..1)
     q_emb = embedder.encode([question], normalize_embeddings=True)[0]
-    scores = np.dot(embeddings, q_emb)
-    top_idx = np.argsort(scores)[::-1][:top_k]
-    return [(chunks[i], float(scores[i])) for i in top_idx]
+    sem_scores = np.clip(np.dot(embeddings, q_emb), 0.0, 1.0)
+
+    # 2. BM25 Exact Keyword Score (normalized 0..1)
+    tokenized_corpus = [_tokenize(c["text"]) for c in chunks]
+    bm25 = BM25Okapi(tokenized_corpus)
+    raw_bm25 = np.array(bm25.get_scores(_tokenize(question)), dtype=float)
+    max_bm25 = raw_bm25.max()
+    bm25_scores = (raw_bm25 / max_bm25) if max_bm25 > 0 else np.zeros_like(raw_bm25)
+
+    # 3. Operative-Clause Boost (prioritizes main order/subject over long name tables)
+    priority_terms = ("order", "subject", "abstract", "hereby", "sanction", "committee", "act,", "government")
+    boost_scores = np.array([
+        0.10 if any(term in c["text"].lower() for term in priority_terms) else 0.0
+        for c in chunks
+    ])
+
+    # Weighted Hybrid Final Score
+    final_scores = (0.55 * sem_scores) + (0.35 * bm25_scores) + boost_scores
+    top_idx = np.argsort(final_scores)[::-1][:top_k]
+    return [(chunks[i], float(final_scores[i])) for i in top_idx]
+
+
+def summarize_locally(full_text: str) -> str:
+    """Rule-based extractive summary for 'Without Groq' mode (zero API keys required)."""
+    lines = [ln.strip() for ln in full_text.splitlines() if ln.strip()]
+    joined = " ".join(lines)
+
+    go_match = re.search(
+        r"(G\.O\.[A-Za-z\.]+No\.?\s*\d+[^\n,]*|Order\s*No\.?\s*[\w\(\)/-]+)",
+        joined,
+        re.IGNORECASE,
+    )
+    go_num = go_match.group(0) if go_match else "Not explicitly detected in OCR"
+
+    subj_match = re.search(
+        r"(?:Sub|Subject|Abstract)\s*[:\-–]\s*(.{20,300}?)(?:\s+Ref|\s+Read|\s+ORDER|\n)",
+        joined,
+        re.IGNORECASE,
+    )
+    subject = subj_match.group(1).strip() if subj_match else (lines[1] if len(lines) > 1 else lines[0][:200])
+
+    order_match = re.search(
+        r"(?:ORDER|O\s*R\s*D\s*E\s*R)\s*[:\-–]?\s*(.{40,550}?)(?:Provided|Encl|To\s+The|\Z)",
+        joined,
+        re.IGNORECASE,
+    )
+    operative_order = order_match.group(1).strip() if order_match else joined[:450]
+
+    amounts = re.findall(r"(?:Rs\.?|INR)\s*[\d,\.]+\s*(?:lakhs?|crores?|/-)?", joined, re.IGNORECASE)
+    acts = re.findall(r"[A-Z][A-Za-z\s]+Act,\s*\d{4}", joined)
+
+    summary_lines = [
+        f"- **Order / Reference:** {go_num}",
+        f"- **Subject / Purpose:** {subject}",
+        f"- **Main Operative Order:** {operative_order}...",
+    ]
+    if amounts:
+        summary_lines.append(f"- **Amounts Mentioned:** {', '.join(dict.fromkeys(amounts[:5]))}")
+    if acts:
+        summary_lines.append(f"- **Statutes / Acts Cited:** {', '.join(dict.fromkeys(acts[:3]))}")
+
+    return "\n".join(summary_lines)
 
 
 def get_active_groq_model(api_key: str) -> str:
