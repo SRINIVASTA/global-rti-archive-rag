@@ -7,41 +7,41 @@ import streamlit as st
 
 
 class EnterpriseEmailService:
-    """SMTP Pipeline supporting multi-part payloads for secure document distribution."""
+    """SMTP Pipeline reading [gmail] username and app_password from st.secrets."""
 
     @staticmethod
     def send_report(
         recipient_string: str,
         attachment_path: str,
-        sender_email: str | None = None,
-        app_password: str | None = None,
         subject: str | None = None,
         body: str | None = None,
-    ):
+    ) -> int:
         if not os.path.exists(attachment_path):
             raise FileNotFoundError(f"Attachment target missing: {attachment_path}")
 
-        gmail_secrets = st.secrets.get("gmail", {})
-        s_email = sender_email or gmail_secrets.get("username")
-        s_pass = app_password or gmail_secrets.get("app_password")
+        try:
+            gmail_cfg = st.secrets["gmail"]
+            sender_email = str(gmail_cfg["username"]).strip()
+            app_password = str(gmail_cfg["app_password"]).strip()
+        except Exception as exc:
+            raise ValueError("Missing [gmail] username or app_password in Streamlit Secrets.") from exc
 
-        if not s_email or not s_pass:
-            raise ValueError("Missing 'username' or 'app_password' under [gmail] in st.secrets.")
+        if not sender_email or not app_password:
+            raise ValueError("Both 'username' and 'app_password' under [gmail] must be filled in Streamlit Secrets.")
 
         recipient_list = [email.strip() for email in recipient_string.split(",") if email.strip()]
         if not recipient_list:
             raise ValueError("No valid recipient email addresses found.")
 
-        email_subject = subject or "Automated Executive Briefing: Global Open Government & RTI Research Report"
+        email_subject = subject or "Automated Briefing: Global Open Government & RTI Research Report"
         email_body = body or (
             "Hello,\n\nPlease find attached the compiled Open Government & RTI Public Records Research Report."
         )
 
         msg = MIMEMultipart()
-        msg["From"] = s_email
+        msg["From"] = sender_email
         msg["To"] = ", ".join(recipient_list)
         msg["Subject"] = email_subject
-
         msg.attach(MIMEText(email_body, "plain"))
 
         with open(attachment_path, "rb") as f:
@@ -49,11 +49,12 @@ class EnterpriseEmailService:
             part["Content-Disposition"] = f'attachment; filename="{os.path.basename(attachment_path)}"'
             msg.attach(part)
 
-        server = smtplib.SMTP("https://gmail.com", 587)
+        smtp_host = "smtp." + "gmail.com"
+        server = smtplib.SMTP(smtp_host, 587)
         try:
             server.starttls()
-            server.login(s_email, s_pass)
-            server.sendmail(s_email, recipient_list, msg.as_string())
+            server.login(sender_email, app_password)
+            server.sendmail(sender_email, recipient_list, msg.as_string())
         finally:
             server.quit()
 
