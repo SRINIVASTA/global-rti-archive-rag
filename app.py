@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import pandas as pd
 from sentence_transformers import SentenceTransformer
@@ -35,7 +36,16 @@ def short_summary(text, title=""):
     words = clean.replace("\n", " ").split()
     return " ".join(words[:10]) + ("..." if len(words) > 10 else "")
 
-# --- SIDEBAR: 1. ENGINE RADIO | 2. SEARCH FILTERS | 3. EXPORT & EMAIL ---
+def _compile_full_report() -> str:
+    """Build clean, deduplicated report text from extracted summaries + unique Q&As."""
+    base = st.session_state.get("base_report", "")
+    qa_dict = st.session_state.get("qa_history", {})
+    if not qa_dict:
+        return base
+    qa_blocks = [f"Q: {q}\nA: {a}" for q, a in qa_dict.items()]
+    return base + "\n\n" + ("=" * 50) + "\n\n" + "\n\n".join(qa_blocks)
+
+# --- SIDEBAR: 1. ENGINE | 2. SEARCH | 3. EXPORT & EMAIL | 4. CLEAR CACHE ---
 with st.sidebar:
     st.header("1. Analysis Engine")
     ai_mode = st.radio(
@@ -72,12 +82,13 @@ with st.sidebar:
     search_btn = st.button("Search Public Records", type="primary", use_container_width=True)
 
     # --- SECTION 3 IN SIDEBAR: LETTERHEAD PDF EXPORT & [gmail] EMAIL ---
-    if "report_body" in st.session_state and st.session_state["report_body"]:
+    if "base_report" in st.session_state and st.session_state["base_report"]:
         st.divider()
         st.header("3. Export & Email Report")
 
         rep_title = st.text_input("Report Heading", value="RTI & Public Records Audit Briefing")
-        pdf_bytes = build_rti_pdf_bytes(rep_title, st.session_state["report_body"])
+        full_report_text = _compile_full_report()
+        pdf_bytes = build_rti_pdf_bytes(rep_title, full_report_text)
 
         st.download_button(
             label="Download Letterhead PDF",
@@ -124,6 +135,17 @@ with st.sidebar:
                     finally:
                         if tmp_path and os.path.exists(tmp_path):
                             os.remove(tmp_path)
+
+    # --- SECTION 4 IN SIDEBAR: CLEAR CACHE & RESET ---
+    st.divider()
+    if st.button("Clear Cache & Reset Session", use_container_width=True):
+        st.cache_data.clear()
+        st.cache_resource.clear()
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        if os.path.exists("data_cache"):
+            shutil.rmtree("data_cache", ignore_errors=True)
+        st.rerun()
 # --- MAIN AREA STEP 1: SEARCH & 10-WORD PREVIEW ---
 if search_btn:
     with st.spinner("Searching public archive..."):
@@ -204,20 +226,22 @@ if "results" in st.session_state and st.session_state["results"]:
                 [c["text"] for c in all_chunks], normalize_embeddings=True
             )
             st.session_state["active_model"] = active_model
-            st.session_state["report_body"] = "\n" + ("=" * 50) + "\n".join(report_sections)
+            st.session_state["base_report"] = "\n" + ("=" * 50) + "\n".join(report_sections)
+            st.session_state["qa_history"] = {}
             st.success(f"Indexed {len(all_chunks)} searchable chunks across {len(selected_ids)} document(s)!")
             st.rerun()
 
-# --- MAIN AREA STEP 3: INTERACTIVE Q&A (WORKS WITH OR WITHOUT GROQ) ---
+# --- MAIN AREA STEP 3: INTERACTIVE Q&A (DEDUPLICATED FOR PDF EXPORT) ---
 if "chunks" in st.session_state and st.session_state["chunks"]:
     st.divider()
     st.subheader("Ask Questions Across Selected Records")
     user_q = st.text_input("Enter your question or search phrase:")
 
     if user_q:
+        clean_q = user_q.strip()
         embedder = load_embedder()
         retrieved = retrieve_top_chunks(
-            user_q,
+            clean_q,
             st.session_state["chunks"],
             st.session_state["embeddings"],
             embedder,
@@ -226,10 +250,10 @@ if "chunks" in st.session_state and st.session_state["chunks"]:
 
         if "With Groq" in ai_mode and groq_api_key:
             model = st.session_state.get("active_model") or get_active_groq_model(groq_api_key)
-            ans_md = answer_with_groq(user_q, retrieved, groq_api_key, model)
+            ans_md = answer_with_groq(clean_q, retrieved, groq_api_key, model)
             st.markdown("### Groq AI Answer")
             st.markdown(ans_md)
-            st.session_state["report_body"] += f"\n\nQ: {user_q}\nA: {ans_md}"
+            st.session_state.setdefault("qa_history", {})[clean_q] = ans_md
             with st.expander("View Source Excerpts"):
                 for r, score in retrieved:
                     st.markdown(f"**{r['source']} (Page {r['page']})** — Relevance: `{score:.2f}`")
@@ -241,6 +265,6 @@ if "chunks" in st.session_state and st.session_state["chunks"]:
                 st.markdown(f"**[{rank}] {r['source']} — Page {r['page']}** (Relevance: `{score:.2f}`)")
                 st.info(r["text"])
                 local_hits.append(f"[{rank}] {r['source']} (p.{r['page']}): {r['text']}")
-            st.session_state["report_body"] += f"\n\nSearch: {user_q}\n" + "\n\n".join(local_hits)
+            st.session_state.setdefault("qa_history", {})[clean_q] = "\n\n".join(local_hits)
 
 render_brand_footer()
