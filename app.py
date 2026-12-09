@@ -35,12 +35,6 @@ def short_summary(text, title=""):
     words = clean.replace("\n", " ").split()
     return " ".join(words[:10]) + ("..." if len(words) > 10 else "")
 
-def _get_secret(section: str, key: str, default: str = "") -> str:
-    try:
-        return str(st.secrets.get(section, {}).get(key, default))
-    except Exception:
-        return default
-
 # --- SIDEBAR: 1. ENGINE RADIO | 2. SEARCH FILTERS | 3. EXPORT & EMAIL ---
 with st.sidebar:
     st.header("1. Analysis Engine")
@@ -77,7 +71,7 @@ with st.sidebar:
     ocr_lang = st.selectbox("OCR Language", ["eng", "eng+tel"])
     search_btn = st.button("Search Public Records", type="primary", use_container_width=True)
 
-    # --- SECTION 3 IN SIDEBAR: LETTERHEAD PDF EXPORT & EMAIL ---
+    # --- SECTION 3 IN SIDEBAR: LETTERHEAD PDF EXPORT & [gmail] EMAIL ---
     if "report_body" in st.session_state and st.session_state["report_body"]:
         st.divider()
         st.header("3. Export & Email Report")
@@ -95,21 +89,6 @@ with st.sidebar:
         )
 
         with st.expander("Distribute via Email (SMTP)", expanded=True):
-            # Auto-fill from st.secrets["email"] (or fallback to header.username), allow override if missing
-            secret_sender = _get_secret("email", "sender_email") or _get_secret("header", "username")
-            secret_pass = _get_secret("email", "app_password") or _get_secret("email", "sender_password")
-
-            sender_email_input = st.text_input(
-                "Sender Gmail",
-                value=secret_sender,
-                placeholder="your.email@gmail.com",
-            )
-            app_pass_input = st.text_input(
-                "Gmail App Password",
-                value=secret_pass,
-                type="password",
-                help="16-character Google App Password (loaded from st.secrets['email'] if set).",
-            )
             to_emails = st.text_input(
                 "Recipient Email(s)",
                 placeholder="recipient1@example.com, recipient2@example.com",
@@ -122,9 +101,7 @@ with st.sidebar:
             )
 
             if st.button("Send Email Report", use_container_width=True):
-                if not sender_email_input.strip() or not app_pass_input.strip():
-                    st.error("Please enter Sender Gmail and Gmail App Password (or add them to st.secrets['email']).")
-                elif not to_emails.strip():
+                if not to_emails.strip():
                     st.warning("Please enter at least one recipient email address.")
                 else:
                     tmp_path = None
@@ -138,8 +115,6 @@ with st.sidebar:
                         sent_count = EnterpriseEmailService.send_report(
                             recipient_string=to_emails,
                             attachment_path=tmp_path,
-                            sender_email=sender_email_input.strip(),
-                            app_password=app_pass_input.strip(),
                             subject=mail_subj,
                             body=mail_note,
                         )
@@ -149,7 +124,6 @@ with st.sidebar:
                     finally:
                         if tmp_path and os.path.exists(tmp_path):
                             os.remove(tmp_path)
-
 # --- MAIN AREA STEP 1: SEARCH & 10-WORD PREVIEW ---
 if search_btn:
     with st.spinner("Searching public archive..."):
