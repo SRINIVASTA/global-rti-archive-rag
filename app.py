@@ -1,3 +1,4 @@
+import hmac
 import os
 import shutil
 import tempfile
@@ -45,6 +46,20 @@ def _compile_full_report() -> str:
     qa_blocks = [f"Q: {q}\nA: {a}" for q, a in qa_dict.items()]
     return base + "\n\n" + ("=" * 50) + "\n\n" + "\n\n".join(qa_blocks)
 
+def _verify_admin_pin(entered_pin: str) -> bool:
+    """Verify entered Admin Dispatch PIN against st.secrets['gmail']['admin_pin'] or st.secrets['admin_pin']."""
+    try:
+        expected_pin = str(
+            st.secrets.get("gmail", {}).get("admin_pin")
+            or st.secrets.get("admin_pin", "")
+        ).strip()
+    except Exception:
+        expected_pin = ""
+
+    if not expected_pin:
+        return False
+    return hmac.compare_digest(entered_pin.strip(), expected_pin)
+
 # --- SIDEBAR: 1. ENGINE | 2. SEARCH | 3. EXPORT & EMAIL | 4. CLEAR CACHE ---
 with st.sidebar:
     st.header("1. Analysis Engine")
@@ -81,7 +96,7 @@ with st.sidebar:
     ocr_lang = st.selectbox("OCR Language", ["eng", "eng+tel"])
     search_btn = st.button("Search Public Records", type="primary", use_container_width=True)
 
-    # --- SECTION 3 IN SIDEBAR: LETTERHEAD PDF EXPORT & [gmail] EMAIL ---
+    # --- SECTION 3 IN SIDEBAR: LETTERHEAD PDF EXPORT & PIN-PROTECTED EMAIL ---
     if "base_report" in st.session_state and st.session_state["base_report"]:
         st.divider()
         st.header("3. Export & Email Report")
@@ -110,9 +125,18 @@ with st.sidebar:
                 value="Hello,\n\nPlease find attached the compiled Open Government & RTI Public Records Research Report.",
                 height=90,
             )
+            admin_pin_input = st.text_input(
+                "Admin Dispatch PIN",
+                type="password",
+                placeholder="Enter Admin PIN to authorize email",
+            )
 
             if st.button("Send Email Report", use_container_width=True):
-                if not to_emails.strip():
+                if not admin_pin_input.strip():
+                    st.error("Admin Dispatch PIN is required to send emails.")
+                elif not _verify_admin_pin(admin_pin_input):
+                    st.error("Invalid Admin Dispatch PIN. Email dispatch blocked.")
+                elif not to_emails.strip():
                     st.warning("Please enter at least one recipient email address.")
                 else:
                     tmp_path = None
