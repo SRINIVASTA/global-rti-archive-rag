@@ -180,7 +180,7 @@ if "results" in st.session_state and st.session_state["results"]:
     selected_ids = edited_df[edited_df["Select"]]["Record_ID"].tolist()
     use_groq = "With Groq" in ai_mode
 
-    # --- MAIN AREA STEP 2: EXTRACT, SUMMARIZE & INDEX SELECTED ---
+    # --- MAIN AREA STEP 2: EXTRACT, SUMMARIZE & STORE IN SESSION STATE ---
     if st.button(f"Extract & Index ({len(selected_ids)} Selected)", disabled=not selected_ids):
         if use_groq and not groq_api_key:
             st.error("Enter a Groq API Key in the sidebar or switch to 'Without Groq (Free Local Search)'.")
@@ -189,34 +189,24 @@ if "results" in st.session_state and st.session_state["results"]:
         active_model = get_active_groq_model(groq_api_key) if use_groq else None
         all_chunks = []
         report_sections = []
+        extracted_docs = []
 
         for rid in selected_ids:
             with st.spinner(f"Extracting & reading {rid}..."):
                 pages = extract_item_text(rid, lang=ocr_lang)
                 full_txt = "\n\n".join(f"--- Page {p} ---\n{t}" for p, t in pages)
 
-                with st.expander(f"Document: {rid}", expanded=True):
-                    if use_groq:
-                        summary_md = summarize_with_groq(full_txt, groq_api_key, active_model)
-                        st.markdown(summary_md)
-                        report_sections.append(f"RECORD: {rid}\n{summary_md}\n")
-                        with st.expander("View Raw Extracted / OCR Text"):
-                            st.text(full_txt[:8000])
-                    else:
-                        local_summary = summarize_locally(full_txt)
-                        st.markdown(local_summary)
-                        report_sections.append(f"RECORD: {rid}\n{local_summary}\n")
-                        with st.expander("View Raw Extracted / OCR Text"):
-                            st.text(full_txt[:8000])
+                if use_groq:
+                    summary_md = summarize_with_groq(full_txt, groq_api_key, active_model)
+                else:
+                    summary_md = summarize_locally(full_txt)
 
-                    st.download_button(
-                        label=f"Download Raw Text ({rid}.txt)",
-                        data=full_txt,
-                        file_name=f"{rid}.txt",
-                        mime="text/plain",
-                        key=f"dl_{rid}",
-                    )
-
+                report_sections.append(f"RECORD: {rid}\n{summary_md}\n")
+                extracted_docs.append({
+                    "rid": rid,
+                    "summary": summary_md,
+                    "full_txt": full_txt,
+                })
                 all_chunks.extend(build_chunks(rid, pages))
 
         if all_chunks:
@@ -226,10 +216,41 @@ if "results" in st.session_state and st.session_state["results"]:
                 [c["text"] for c in all_chunks], normalize_embeddings=True
             )
             st.session_state["active_model"] = active_model
+            st.session_state["extracted_docs"] = extracted_docs
             st.session_state["base_report"] = "\n" + ("=" * 50) + "\n".join(report_sections)
             st.session_state["qa_history"] = {}
-            st.success(f"Indexed {len(all_chunks)} searchable chunks across {len(selected_ids)} document(s)!")
             st.rerun()
+
+# --- PERSISTENT DISPLAY OF EXTRACTED SUMMARIES & RAW TEXT ---
+if "extracted_docs" in st.session_state and st.session_state["extracted_docs"]:
+    st.success(
+        f"Indexed {len(st.session_state['chunks'])} searchable chunks across "
+        f"{len(st.session_state['extracted_docs'])} document(s)!"
+    )
+    for doc in st.session_state["extracted_docs"]:
+        rid = doc["rid"]
+        with st.expander(f"Document: {rid}", expanded=True):
+            st.markdown(doc["summary"])
+
+            col_dl, col_chk = st.columns([1, 2])
+            with col_dl:
+                st.download_button(
+                    label=f"Download Raw Text ({rid}.txt)",
+                    data=doc["full_txt"],
+                    file_name=f"{rid}.txt",
+                    mime="text/plain",
+                    key=f"dl_{rid}",
+                )
+            with col_chk:
+                show_raw = st.checkbox("View Raw Extracted / OCR Text", key=f"raw_chk_{rid}")
+
+            if show_raw:
+                st.text_area(
+                    label=f"Full Extracted Text — {rid}",
+                    value=doc["full_txt"],
+                    height=300,
+                    key=f"raw_area_{rid}",
+                )
 
 # --- MAIN AREA STEP 3: INTERACTIVE Q&A (DEDUPLICATED FOR PDF EXPORT) ---
 if "chunks" in st.session_state and st.session_state["chunks"]:
