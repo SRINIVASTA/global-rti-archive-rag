@@ -12,6 +12,7 @@ from src.rag_engine import (
     build_chunks,
     get_active_groq_model,
     retrieve_top_chunks,
+    summarize_locally,
     summarize_with_groq,
 )
 from src.theme import inject_app_css, render_brand_footer
@@ -22,11 +23,9 @@ inject_app_css()
 st.title("Global Open Government & RTI Archive Explorer")
 st.caption("Search, OCR, audit, and distribute public government records worldwide — with or without Groq AI.")
 
-
 @st.cache_resource
 def load_embedder():
     return SentenceTransformer("all-MiniLM-L6-v2")
-
 
 def short_summary(text, title=""):
     clean = str(text or title)
@@ -36,8 +35,13 @@ def short_summary(text, title=""):
     words = clean.replace("\n", " ").split()
     return " ".join(words[:10]) + ("..." if len(words) > 10 else "")
 
+def _get_secret(section: str, key: str, default: str = "") -> str:
+    try:
+        return str(st.secrets.get(section, {}).get(key, default))
+    except Exception:
+        return default
 
-# --- SIDEBAR: ENGINE RADIO + SEARCH FILTERS ---
+# --- SIDEBAR: 1. ENGINE RADIO | 2. SEARCH FILTERS | 3. EXPORT & EMAIL ---
 with st.sidebar:
     st.header("1. Analysis Engine")
     ai_mode = st.radio(
@@ -73,7 +77,80 @@ with st.sidebar:
     ocr_lang = st.selectbox("OCR Language", ["eng", "eng+tel"])
     search_btn = st.button("Search Public Records", type="primary", use_container_width=True)
 
-# --- STEP 1: SEARCH & 10-WORD PREVIEW ---
+    # --- SECTION 3 IN SIDEBAR: LETTERHEAD PDF EXPORT & EMAIL ---
+    if "report_body" in st.session_state and st.session_state["report_body"]:
+        st.divider()
+        st.header("3. Export & Email Report")
+
+        rep_title = st.text_input("Report Heading", value="RTI & Public Records Audit Briefing")
+        pdf_bytes = build_rti_pdf_bytes(rep_title, st.session_state["report_body"])
+
+        st.download_button(
+            label="Download Letterhead PDF",
+            data=pdf_bytes,
+            file_name="RTI_Letterhead_Report.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
+
+        with st.expander("Distribute via Email (SMTP)", expanded=True):
+            # Auto-fill from st.secrets["email"] (or fallback to header.username), allow override if missing
+            secret_sender = _get_secret("email", "sender_email") or _get_secret("header", "username")
+            secret_pass = _get_secret("email", "app_password") or _get_secret("email", "sender_password")
+
+            sender_email_input = st.text_input(
+                "Sender Gmail",
+                value=secret_sender,
+                placeholder="your.email@gmail.com",
+            )
+            app_pass_input = st.text_input(
+                "Gmail App Password",
+                value=secret_pass,
+                type="password",
+                help="16-character Google App Password (loaded from st.secrets['email'] if set).",
+            )
+            to_emails = st.text_input(
+                "Recipient Email(s)",
+                placeholder="recipient1@example.com, recipient2@example.com",
+            )
+            mail_subj = st.text_input("Email Subject", value=rep_title)
+            mail_note = st.text_area(
+                "Email Body",
+                value="Hello,\n\nPlease find attached the compiled Open Government & RTI Public Records Research Report.",
+                height=90,
+            )
+
+            if st.button("Send Email Report", use_container_width=True):
+                if not sender_email_input.strip() or not app_pass_input.strip():
+                    st.error("Please enter Sender Gmail and Gmail App Password (or add them to st.secrets['email']).")
+                elif not to_emails.strip():
+                    st.warning("Please enter at least one recipient email address.")
+                else:
+                    tmp_path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            delete=False, suffix=".pdf", prefix="RTI_Report_"
+                        ) as tmp:
+                            tmp.write(pdf_bytes)
+                            tmp_path = tmp.name
+
+                        sent_count = EnterpriseEmailService.send_report(
+                            recipient_string=to_emails,
+                            attachment_path=tmp_path,
+                            sender_email=sender_email_input.strip(),
+                            app_password=app_pass_input.strip(),
+                            subject=mail_subj,
+                            body=mail_note,
+                        )
+                        st.success(f"Report sent to {sent_count} recipient(s)!")
+                    except Exception as e:
+                        st.error(f"Email delivery failed: {e}")
+                    finally:
+                        if tmp_path and os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+
+# --- MAIN AREA STEP 1: SEARCH & 10-WORD PREVIEW ---
 if search_btn:
     with st.spinner("Searching public archive..."):
         q, items = search_records(
@@ -107,7 +184,7 @@ if "results" in st.session_state and st.session_state["results"]:
     selected_ids = edited_df[edited_df["Select"]]["Record_ID"].tolist()
     use_groq = "With Groq" in ai_mode
 
-    # --- STEP 2: EXTRACT, SUMMARIZE & INDEX SELECTED ---
+    # --- MAIN AREA STEP 2: EXTRACT, SUMMARIZE & INDEX SELECTED ---
     if st.button(f"Extract & Index ({len(selected_ids)} Selected)", disabled=not selected_ids):
         if use_groq and not groq_api_key:
             st.error("Enter a Groq API Key in the sidebar or switch to 'Without Groq (Free Local Search)'.")
@@ -130,9 +207,11 @@ if "results" in st.session_state and st.session_state["results"]:
                         with st.expander("View Raw Extracted / OCR Text"):
                             st.text(full_txt[:8000])
                     else:
-                        st.info("Local Mode: Extracted text preview shown below (no LLM API used).")
-                        st.text(full_txt[:3000] + ("..." if len(full_txt) > 3000 else ""))
-                        report_sections.append(f"RECORD: {rid}\n{full_txt[:2500]}\n")
+                        local_summary = summarize_locally(full_txt)
+                        st.markdown(local_summary)
+                        report_sections.append(f"RECORD: {rid}\n{local_summary}\n")
+                        with st.expander("View Raw Extracted / OCR Text"):
+                            st.text(full_txt[:8000])
 
                     st.download_button(
                         label=f"Download Raw Text ({rid}.txt)",
@@ -153,8 +232,9 @@ if "results" in st.session_state and st.session_state["results"]:
             st.session_state["active_model"] = active_model
             st.session_state["report_body"] = "\n" + ("=" * 50) + "\n".join(report_sections)
             st.success(f"Indexed {len(all_chunks)} searchable chunks across {len(selected_ids)} document(s)!")
+            st.rerun()
 
-# --- STEP 3: INTERACTIVE Q&A (WORKS WITH OR WITHOUT GROQ) ---
+# --- MAIN AREA STEP 3: INTERACTIVE Q&A (WORKS WITH OR WITHOUT GROQ) ---
 if "chunks" in st.session_state and st.session_state["chunks"]:
     st.divider()
     st.subheader("Ask Questions Across Selected Records")
@@ -188,60 +268,5 @@ if "chunks" in st.session_state and st.session_state["chunks"]:
                 st.info(r["text"])
                 local_hits.append(f"[{rank}] {r['source']} (p.{r['page']}): {r['text']}")
             st.session_state["report_body"] += f"\n\nSearch: {user_q}\n" + "\n\n".join(local_hits)
-
-# --- STEP 4: LETTERHEAD PDF EXPORT & ENTERPRISE EMAIL DISTRIBUTION ---
-if "report_body" in st.session_state and st.session_state["report_body"]:
-    st.divider()
-    st.subheader("Export Official Letterhead PDF & Email Distribution")
-
-    rep_title = st.text_input("Report Heading", value="RTI & Public Records Audit Briefing")
-    pdf_bytes = build_rti_pdf_bytes(rep_title, st.session_state["report_body"])
-
-    col_pdf, col_mail = st.columns([1, 2])
-    with col_pdf:
-        st.download_button(
-            label="Download Letterhead PDF",
-            data=pdf_bytes,
-            file_name="RTI_Letterhead_Report.pdf",
-            mime="application/pdf",
-            type="primary",
-            use_container_width=True,
-        )
-
-    with col_mail:
-        with st.expander("Distribute Report via Email (SMTP)", expanded=False):
-            to_emails = st.text_input(
-                "Recipient Email(s) (comma-separated)",
-                placeholder="recipient1@example.com, recipient2@example.com",
-            )
-            mail_subj = st.text_input("Email Subject", value=rep_title)
-            mail_note = st.text_area(
-                "Email Body",
-                value="Hello,\n\nPlease find attached the compiled Open Government & RTI Public Records Research Report.",
-            )
-            if st.button("Send Email Report"):
-                if not to_emails.strip():
-                    st.warning("Please enter at least one recipient email address.")
-                else:
-                    tmp_path = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            delete=False, suffix=".pdf", prefix="RTI_Report_"
-                        ) as tmp:
-                            tmp.write(pdf_bytes)
-                            tmp_path = tmp.name
-
-                        sent_count = EnterpriseEmailService.send_report(
-                            recipient_string=to_emails,
-                            attachment_path=tmp_path,
-                            subject=mail_subj,
-                            body=mail_note,
-                        )
-                        st.success(f"Report dispatched successfully to {sent_count} recipient(s)!")
-                    except Exception as e:
-                        st.error(f"Email delivery failed: {e}")
-                    finally:
-                        if tmp_path and os.path.exists(tmp_path):
-                            os.remove(tmp_path)
 
 render_brand_footer()
