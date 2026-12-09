@@ -26,7 +26,7 @@ def get_letterhead_config() -> dict:
     footer = st.secrets["footer"]
 
     username = header["username"]
-    phone = header.get("phone", "")
+    phone = header["phone"]
     footer_location = footer["location"]
 
     return {
@@ -41,7 +41,7 @@ def get_letterhead_config() -> dict:
         "footer_company": footer["company_name"],
         "footer_founder": footer["founder_name"],
         "footer_services": footer["services"],
-        "footer_contact": f"{username} | {phone} | {footer_location}" if phone else f"{username} | {footer_location}",
+        "footer_contact": f"{username} | {phone} | {footer_location}",
     }
 
 
